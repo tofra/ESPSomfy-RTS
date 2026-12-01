@@ -499,7 +499,7 @@ class Transceiver {
     somfy_frame_t frame;
   public:
     bool startRawCapture();
-    bool sendGenericRF(uint64_t code, uint8_t bits, uint8_t repeats);
+    bool sendGenericRF(uint32_t code, uint8_t repeats);
     void stopRawCapture();
     bool rawActive();
     uint16_t rawResult(int32_t *out, uint16_t capacity);

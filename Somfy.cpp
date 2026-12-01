@@ -6,6 +6,7 @@
 #include "Utils.h"
 #include "ConfigSettings.h"
 #include "Somfy.h"
+#include "GenericRF.h"
 #include "Sockets.h"
 #include "MQTT.h"
 #include "ConfigFile.h"
@@ -4382,40 +4383,6 @@ void Transceiver::sendFrame(byte *frame, uint8_t sync, uint8_t bitLength) {
     delayMicroseconds(13717);
   }
 }
-// Temporary raw RF diagnostic. No configuration is persisted.
-static volatile uint32_t rawLast = 0;
-static volatile uint16_t rawCount = 0;
-static volatile bool rawStarted = false;
-static volatile int32_t rawPulses[512];
-static uint8_t rawPin;
-static int32_t rawPending = 0;
-static int32_t rawGlitch = 0;
-static uint32_t rawDeadline;
-static portMUX_TYPE rawMux = portMUX_INITIALIZER_UNLOCKED;
-static void RECEIVE_ATTR rawEdge() {
-  const uint32_t now = micros();
-  const bool high = digitalRead(rawPin);
-  portENTER_CRITICAL_ISR(&rawMux);
-  if(rawStarted && rawCount < 512) {
-    uint32_t dt = now - rawLast;
-    if(dt <= 1000000) {
-      int32_t pulse = high ? -(int32_t)dt : (int32_t)dt;
-      if(dt < 150) rawGlitch += dt;
-      else {
-        if(rawPending && ((rawPending > 0) == (pulse > 0))) {
-          rawPending += pulse + (pulse > 0 ? rawGlitch : -rawGlitch);
-        } else {
-          if(rawPending) rawPulses[rawCount++] = rawPending;
-          rawPending = pulse;
-        }
-        rawGlitch = 0;
-      }
-    } else { rawPending = 0; rawGlitch = 0; }
-  }
-  rawLast = now;
-  rawStarted = true;
-  portEXIT_CRITICAL_ISR(&rawMux);
-}
 void Transceiver::stopRawCapture() {
   if(rxmode != 4) return;
   this->disableReceive();
@@ -4427,27 +4394,20 @@ void Transceiver::stopRawCapture() {
   Serial.println("RAW: Somfy restored");
 }
 bool Transceiver::startRawCapture() {
-  if(rxmode != 1 || !this->config.radioInit || tx_queue.length != 0) return false;
+  if(rxmode != 1 || !this->config.radioInit || !config.enabled || tx_queue.length != 0) return false;
   this->disableReceive();
   ELECHOUSE_cc1101.setSidle();
   ELECHOUSE_cc1101.setMHZ(433.92f);
   ELECHOUSE_cc1101.setManchester(0);
-  rawPin = this->config.RXPin;
-  rawCount = 0;
-  rawPending = 0;
-  rawGlitch = 0;
-  rawStarted = false;
-  rawDeadline = millis() + 5000;
-  interruptPin = digitalPinToInterrupt(rawPin);
+  interruptPin = digitalPinToInterrupt(config.RXPin);
   rxmode = 4;
   ELECHOUSE_cc1101.SetRx();
-  attachInterrupt(interruptPin, rawEdge, CHANGE);
+  GenericRF::startCapture(config.RXPin, interruptPin);
   return true;
 }
-// Experimental OOK transmitter; no persistent radio settings changed.
-bool Transceiver::sendGenericRF(uint64_t code, uint8_t bits, uint8_t repeats) {
+bool Transceiver::sendGenericRF(uint32_t code, uint8_t repeats) {
   if(rxmode != 1 || !config.radioInit || !config.enabled || tx_queue.length != 0) return false;
-  if((bits != 24 && bits != 40) || repeats < 1 || repeats > 5 || (code >> bits)) return false;
+  if(repeats < 1 || repeats > 5 || (code >> 24)) return false;
   disableReceive();
   ELECHOUSE_cc1101.setSidle();
   ELECHOUSE_cc1101.setMHZ(433.92f);
@@ -4456,26 +4416,7 @@ bool Transceiver::sendGenericRF(uint64_t code, uint8_t bits, uint8_t repeats) {
   pinMode(pin, OUTPUT);
   digitalWrite(pin, LOW);
   ELECHOUSE_cc1101.SetTx();
-  for(uint8_t r = 0; r < repeats; r++) {
-    if(bits == 40) {
-      for(uint8_t i = 0; i < 4; i++) {
-        digitalWrite(pin, HIGH); delayMicroseconds(1020);
-        digitalWrite(pin, LOW); delayMicroseconds(970);
-      }
-      digitalWrite(pin, HIGH); delayMicroseconds(565);
-      digitalWrite(pin, LOW); delayMicroseconds(7800);
-    }
-    for(int8_t i = bits - 1; i >= 0; i--) {
-      bool one = (code >> i) & 1;
-      digitalWrite(pin, HIGH);
-      delayMicroseconds(bits == 40 ? 565 : (one ? 1225 : 425));
-      digitalWrite(pin, LOW);
-      delayMicroseconds(bits == 40 ? (one ? 4100 : 1870) : (one ? 375 : 1180));
-    }
-    digitalWrite(pin, HIGH); delayMicroseconds(bits == 40 ? 610 : 425);
-    digitalWrite(pin, LOW); delayMicroseconds(bits == 40 ? 15000 : 12000);
-    yield();
-  }
+  GenericRF::send24(pin, code, repeats);
   ELECHOUSE_cc1101.setSidle();
   ELECHOUSE_cc1101.setMHZ(config.frequency);
   ELECHOUSE_cc1101.setManchester(1);
@@ -4485,35 +4426,12 @@ bool Transceiver::sendGenericRF(uint64_t code, uint8_t bits, uint8_t repeats) {
 }
 bool Transceiver::rawActive() { return rxmode == 4; }
 uint16_t Transceiver::rawResult(int32_t *out, uint16_t capacity) {
-  if(rawActive()) return 0;
-  portENTER_CRITICAL(&rawMux);
-  uint16_t count = rawCount < capacity ? rawCount : capacity;
-  for(uint16_t i = 0; i < count; i++) out[i] = rawPulses[i];
-  portEXIT_CRITICAL(&rawMux);
-  return count;
+  return rawActive() ? 0 : GenericRF::result(out, capacity);
 }
 void Transceiver::rawConsole() {
-  if(rxmode != 4) return;
-  bool ready;
-  portENTER_CRITICAL(&rawMux);
-  ready = rawCount >= 512 || (rawCount >= 12 && (uint32_t)(micros() - rawLast) > 20000);
-  if(!ready && rawStarted && (uint32_t)(micros() - rawLast) > 20000) {
-    rawCount = 0;
-    rawPending = 0;
-    rawGlitch = 0;
-    rawStarted = false;
-  }
-  portEXIT_CRITICAL(&rawMux);
-  if(ready || (int32_t)(millis() - rawDeadline) >= 0) {
-    this->stopRawCapture();
-    portENTER_CRITICAL(&rawMux);
-    uint16_t count = rawCount;
-    portEXIT_CRITICAL(&rawMux);
-    Serial.printf("RAW: %u pulses%s\n", count, count == 512 ? " (buffer full)" : "");
-    for(uint16_t i = 0; i < count; i++) {
-      Serial.print((int32_t)rawPulses[i]);
-      Serial.print(i + 1 == count ? '\n' : ',');
-    }
+  if(rxmode == 4 && GenericRF::captureReady()) {
+    stopRawCapture();
+    GenericRF::logResult();
   }
 }
 void RECEIVE_ATTR Transceiver::handleReceive() {
