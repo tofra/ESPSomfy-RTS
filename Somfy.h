@@ -494,9 +494,15 @@ struct transceiver_config_t {
 class Transceiver {
   private:
     static void handleReceive();
+    void rawConsole();
     bool _received = false;
     somfy_frame_t frame;
   public:
+    bool startRawCapture();
+    bool sendGenericRF(uint64_t code, uint8_t bits, uint8_t repeats);
+    void stopRawCapture();
+    bool rawActive();
+    uint16_t rawResult(int32_t *out, uint16_t capacity);
     transceiver_config_t config;
     bool printBuffer = false;
     //bool toJSON(JsonObject& obj);
